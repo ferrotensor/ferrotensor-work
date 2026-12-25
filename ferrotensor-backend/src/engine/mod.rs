@@ -13,12 +13,14 @@ use wgpu::{util::DeviceExt, Buffer};
 mod attention;
 mod coop;
 mod decode_matvec;
+mod decode_matvec_gen;
 mod decode_matvec_nk;
 mod decode_matvec_wide;
 mod decode_split;
 mod elementwise;
 mod embedding_half;
 mod flash_coop;
+mod flash_coop_gen;
 mod fused_decode;
 mod kv_half;
 mod linear_attn;
@@ -28,12 +30,17 @@ mod matmul_fused;
 mod matvec_q4_fast;
 mod misc;
 mod moe;
+mod moe_late;
+mod moe_route_gpu;
+mod moe_rows;
 mod multirow;
 mod norm;
+mod q4_lanes;
 mod q8;
 mod quant;
 mod qwen4_attention;
 mod qwen4_index;
+mod qwen4_step;
 mod skinny;
 mod small_m;
 mod training;
@@ -52,16 +59,29 @@ pub use matmul_fused::{FusedA, FusedOut, FusedSpec};
 pub use matvec_q4_fast::Q4FastConfig;
 pub use moe::{
     moe_route, moe_route_skipping, ExpertEncoding, ExpertSlots, ExpertStore, MoeBlock, MoeRouting,
-    PlacedExperts, ResolveSlots,
+    PlacedExperts, ResolveSlots, RowBuffers,
 };
+pub use moe_late::{LateExpert, LateInputs, LATE_ENTRIES_MAX, LATE_PLACES_MAX};
+pub use moe_route_gpu::{
+    PendingRoutes, ResidentArgs, ResidentPicks, ResidentTable, RouteLog, RoutedBlock, TableChange,
+    MAX_ROUTED_EXPERTS, RESIDENT_TOP_K_MAX,
+};
+pub use moe_rows::{RowBatch, RowEntry};
 pub use norm::LayerNormError;
+pub use q4_lanes::{Q4LaneConfig, Q4LaneRows};
 pub use qwen4_attention::{
     qwen4_rope_table, Qwen4AttnArgs, Qwen4AttnPath, Qwen4AttnShape, QWEN4_MAX_HEAD_DIM,
 };
 pub use qwen4_index::{qwen4_index_rope, Qwen4IndexArgs, Qwen4IndexShape};
+pub use qwen4_step::{
+    DeltaCore, DeltaList, HyperKeep, HyperMixOut, HyperPending, HyperWeights, DELTA_CORE_ROWS,
+    HYPER_MIX_ROWS,
+};
 pub use skinny::SkinnyTile;
 pub use small_m::{SmallMLaunch, SmallMTile};
-pub use training::{AdamParams, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK};
+pub use training::{
+    AdamParams, CopyRange, FlatLayout, FLAT_MAX_ELEMS, MASKED_CE_SKIP, SUM_SQUARES_CHUNK,
+};
 
 /// The full WGSL source compiled into the engine's shader module.
 fn shader_source() -> String {
@@ -214,7 +234,7 @@ fn q4_b_matmul(src: &str) -> String {
 /// Entry points of kernels.wgsl that call `arrayLength`, so they must be
 /// bound to exactly their tensors' bytes (see [`needs_exact_size`]). A test
 /// checks this list against the shader source.
-const EXACT_SIZE_ENTRIES: [&str; 36] = [
+const EXACT_SIZE_ENTRIES: [&str; 33] = [
     "rope",
     "rope_out",
     "silu",
@@ -242,13 +262,10 @@ const EXACT_SIZE_ENTRIES: [&str; 36] = [
     "relu_backward",
     "affine_dequantize",
     "gradient_norm_squared",
-    "clip_grad_by_norm",
     "silu_gate_fused",
     "silu_gate_backward",
     "gradient_accumulate",
     "gradient_scale",
-    "fp32_to_fp16",
-    "fp16_to_fp32",
     "embedding_gather",
     "embedding_scatter",
 ];
@@ -451,7 +468,6 @@ pub struct ComputeEngine {
     ce_loss: Kernel,
     ce_loss_bw: Kernel,
     grad_norm: Kernel,
-    grad_clip: Kernel,
     silu_gate: Kernel,
     silu_gate_bw: Kernel,
     rms_residual: Kernel,
@@ -514,6 +530,11 @@ pub struct ComputeEngine {
     /// The Gated DeltaNet, hyper-connection and n-gram kernels, compiled the
     /// first time one is needed; the error is why the device refused them.
     linear_attn: std::sync::OnceLock<Result<linear_attn::LinearAttnKernels, String>>,
+    /// The fused kernels of a Qwen4 step.
+    qwen4_step: qwen4_step::Qwen4StepKernels,
+    /// The 4-bit kernels for the rows of a pass on an Apple GPU, compiled the
+    /// first time a size runs.
+    q4_lanes: q4_lanes::Q4Lanes,
     /// The 8-bit weight kernels, compiled the first time a product runs.
     q8: q8::Q8Kernels,
     /// The kernels that split the output of the fused decode projections,
@@ -529,6 +550,11 @@ pub struct ComputeEngine {
     /// The MoE expert kernels, compiled the first time a block runs; `None`
     /// inside when the device refused them.
     moe: moe::MoeCell,
+    /// The kernels of experts that arrive after their layer ran.
+    moe_late: moe_late::LateKernels,
+    /// The resident routing kernel, compiled the first time a layer routes on
+    /// the GPU; `None` inside when the device refused it.
+    moe_route: moe_route_gpu::RouteCell,
     /// Cooperative-matrix matmul kernels, when the device has them.
     coop: Option<coop::Coop>,
     /// Skinny matmul kernels, compiled the first time a tile and layout run.
@@ -583,7 +609,7 @@ impl ComputeEngine {
             .shader_checks()
             .module(&ctx.device, "Kernels", combined_src);
         let k = |entry: &'static str| Kernel::new(ctx, &module, entry);
-        let limits = ctx.device.limits();
+        let profile = ctx.profile();
 
         Self {
             matmul: k("matmul_blocked"),
@@ -637,7 +663,6 @@ impl ComputeEngine {
             ce_loss: k("cross_entropy_loss"),
             ce_loss_bw: k("cross_entropy_backward"),
             grad_norm: k("gradient_norm_squared"),
-            grad_clip: k("clip_grad_by_norm"),
             silu_gate: k("silu_gate_fused"),
             silu_gate_bw: k("silu_gate_backward"),
             rms_residual: k("rms_norm_residual"),
@@ -652,26 +677,24 @@ impl ComputeEngine {
             flash_group_sum: k("flash_group_sum"),
             split_reduce: k("matmul_split_reduce"),
             small_m: Mutex::new(HashMap::new()),
-            small_m_max_bytes: limits.max_compute_workgroup_storage_size,
-            small_m_max_threads: limits
-                .max_compute_invocations_per_workgroup
-                .min(limits.max_compute_workgroup_size_x),
-            split_target: small_m::split_target(ctx.adapter.get_info().device_type),
+            small_m_max_bytes: profile.max_workgroup_storage_bytes,
+            small_m_max_threads: profile.max_workgroup_threads,
+            split_target: profile.fill_target_workgroups(),
             // On an Apple M2 a LoRA step of SmolLM2-135M (rank 8, 8 sequences)
             // took 1.26 s with the thin kernel for the gradient products and
             // 1.03 s with the tile kernel (3 December 2026).
-            transposed_a_skips_thin: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            transposed_a_skips_thin: profile.is_metal(),
             // On an Apple M2 the small-M kernel ran the LM-head product of a
             // SmolLM2-135M LoRA step (168 rows, K 576, N 49,152) at about 77
             // GFLOP/s, 123 ms, where the tile kernel runs the base projections
             // at about 650 GFLOP/s; at batch 2 every projection took it, about
             // 6 ms a call (3 December 2026).
-            small_m_skips: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            small_m_skips: profile.is_metal(),
             decode_matvec: decode_matvec::DecodeMatvec::new(ctx),
             q4_fast: matvec_q4_fast::Q4Fast::new(),
             decode_wide: decode_matvec_wide::DecodeWide::default(),
             decode_mode: decode_matvec_wide::DecodeMode::from_env(),
-            decode_metal: ctx.adapter.get_info().backend == wgpu::Backend::Metal,
+            decode_metal: profile.is_metal(),
             multirow: multirow::MultiRow::default(),
             multirow_mode: multirow::MultirowMode::from_env(),
             decode_nk: decode_matvec_nk::DecodeNk::default(),
@@ -680,15 +703,16 @@ impl ComputeEngine {
             kv_half: std::sync::OnceLock::new(),
             embedding_half: std::sync::OnceLock::new(),
             linear_attn: std::sync::OnceLock::new(),
+            qwen4_step: qwen4_step::Qwen4StepKernels::new(),
+            q4_lanes: q4_lanes::Q4Lanes::default(),
             q8: q8::Q8Kernels::new(),
             fused_decode: std::sync::OnceLock::new(),
             qwen4_attn: std::sync::OnceLock::new(),
             qwen4_idx: std::sync::OnceLock::new(),
             moe: std::sync::OnceLock::new(),
-            coop: coop::Coop::new(
-                ctx,
-                small_m::split_target(ctx.adapter.get_info().device_type),
-            ),
+            moe_late: moe_late::LateKernels::default(),
+            moe_route: std::sync::OnceLock::new(),
+            coop: coop::Coop::new(ctx, profile.fill_target_workgroups()),
             skinny: Mutex::new(HashMap::new()),
             fused_ref: Mutex::new(HashMap::new()),
             lora_group: Mutex::new(HashMap::new()),
@@ -834,13 +858,30 @@ impl ComputeEngine {
         dst: &UnifiedTensor,
         dst_offset: usize,
     ) {
+        self.copy_tensor_slice(ctx, src, 0, dst, dst_offset, src.size_in_bytes() as usize);
+    }
+
+    /// Copies `bytes` from `src` starting at byte offset `src_offset` into
+    /// `dst` starting at byte offset `dst_offset`.
+    pub fn copy_tensor_slice(
+        &self,
+        ctx: &WgpuContext,
+        src: &UnifiedTensor,
+        src_offset: usize,
+        dst: &UnifiedTensor,
+        dst_offset: usize,
+        bytes: usize,
+    ) {
+        if bytes == 0 {
+            return;
+        }
         ctx.record(|encoder| {
             encoder.copy_buffer_to_buffer(
                 src.buffer(),
-                0,
+                src_offset as u64,
                 dst.buffer(),
                 dst_offset as u64,
-                src.size_in_bytes(),
+                bytes as u64,
             );
         });
     }

@@ -906,7 +906,8 @@ the weight's tensor in the model's GGUF; for `llama` the rows of `lora_b`
 of the query and key projections move as the weights' rows do. llama.cpp
 adds `alpha / rank * lora_b lora_a` to each weight, which is what the merged
 export adds. The adapter holds no positions, so a scaled RoPE or a sliding
-window in `config.json` does not stop it. A PiSSA adapter (trained on
+window in `config.json` does not stop it, and it carries no activation, so an
+activation other than SiLU does not either. A PiSSA adapter (trained on
 residual weights the model's GGUF does not hold), an adapter of the
 embeddings, one of an `lm_head` tied to them and one with alpha 0 (which
 llama.cpp reads as scale 1) are refused with exit code 2: export those
@@ -929,8 +930,8 @@ leaves out the leading `▁` where llama.cpp puts one, before text that starts
 with a space and, with `prepend_scheme` `first`, after a special token. An
 existing `--out`, any other
 `model_type`, a scaled `rope_scaling` or `rope_parameters` (Llama 3.1 and
-later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), any other bias (every bias of a `llama`
-model), a quantized base and tensors without a llama.cpp name are refused too,
+later: the training and `generate` paths run it, the GGUF file does not carry it), a sliding window (Qwen2 with `use_sliding_window`: the training and `generate` paths apply it, the GGUF file does not carry it), a `hidden_act` other than SiLU (the forward pass also runs `gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`; llama.cpp runs a `llama` or `qwen2` MLP with SiLU), any other bias (every bias of a `llama`
+model), a quantized base and tensors without a llama.cpp name (a fused `qkv_proj` or `gate_up_proj`, which the forward pass loads) are refused too,
 with exit code 2. The file is written to the GGUF v3 specification.
 On the A10G run of 16 November 2026, llama.cpp (commit `9fba51d`, CPU build,
 `llama-simple`) loaded the SmolLM2-1.7B file of 218 tensors, and its greedy
@@ -971,8 +972,8 @@ untied `lm_head` is a linear and has a copy. The hash fields are placeholders
 that readers ignore. `--lora` keeps the adapter next to the base model, so
 llama.cpp and Ollama run the base model; use `export-gguf --lora` for a
 merged file. A PiSSA adapter, an existing `--out`, a tokenizer that
-`export-gguf` refuses and the other inputs `export-gguf` refuses exit with
-code 2. `--json` prints
+`export-gguf` refuses and the other inputs `export-gguf` refuses (such as a
+`hidden_act` other than SiLU) exit with code 2. `--json` prints
 `{"out_file", "gguf_tensors", "tail_tensors", "tail_bytes", "file_bytes"}`.
 
 ### Qwen4 mixture-of-experts models
@@ -980,8 +981,8 @@ code 2. `--json` prints
 For a `qwen4_moe` checkpoint `pack` writes a 4-bit pack for models that are
 larger than the memory of the machine. The file is a FerroPack file with no
 GGUF tensors, so only `ferrotensor_loader::q4pack::Q4Pack` opens it; the
-Llama-style reader says so. Run it with the model directory as for any
-model, and with `--hot-map FILE` to order the experts:
+Llama-style reader says so. `--model` takes the model directory as for any
+model, and `--hot-map FILE` orders the experts:
 
 ```bash
 ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap.json
@@ -989,6 +990,10 @@ ferrotensor pack --model ./Qwen4-35B-A3B --out qwen4-q4.ft.gguf --hot-map hotmap
 
 A step-by-step guide for Linux, Windows and macOS, with settings for small
 GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
+`generate` and `chat` take `--fast` for such a pack: a layer does not wait for
+an expert that is not in memory, and a pass of the model takes up to 4 tokens.
+The replies are not those of the exact model; the
+[guide](../docs/qwen4.md#fast-mode) has the measured speed and difference.
 
 - Each (layer, expert) is one entry that holds the gate, up and down matrices
   as 4-bit codes with an f16 scale and minimum per group of 64 values (32 or
@@ -1006,7 +1011,7 @@ GPUs and the tested machines, is in [docs/qwen4.md](../docs/qwen4.md).
   vision tower (`model.visual.*`) is left out, because the runtime is text
   only; the pack JSON lists what was left out and why under `skipped`. The
   `mtp.*` tensors are packed, the fused experts of the draft head as 4-bit
-  matrices, and the runtime does not read them. A checkpoint with
+  matrices, and only `--fast` and `--speculate mtp` read them. A checkpoint with
   `model.layers.N` names packs the same way.
 - The tokenizer: the repository keeps its standard fast tokenizer in
   `tokenizer-compat/`, and the writer stores `tokenizer-compat/tokenizer.json`
@@ -1537,8 +1542,9 @@ ends it. After each reply stderr gets the same line `generate` prints (prompt
 tokens, new tokens, prefill time, decode speed). `--temperature`, `--top-k`,
 `--top-p`, `--seed` and `--max-new-tokens` work as in `generate`. Without
 `--max-new-tokens` a reply gets at most 128 new tokens, or half of the model's
-positions when that is fewer, in every mode (a model trained from scratch can
-have 128 positions, and 128 new tokens would leave no room for a question). A
+positions when that is fewer, in every mode but `--fast` (a model trained from
+scratch can have 128 positions, and 128 new tokens would leave no room for a
+question). With `--fast` it gets at most half of `--context`. A
 value you give is used as it is: when the conversation does not fit next to
 it, `chat` exits with code 2. A model with 256 positions or more keeps 128.
 

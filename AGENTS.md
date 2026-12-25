@@ -80,8 +80,10 @@ the commands); piped input, `--json` and `--plain` keep the line protocol below.
 A `qwen4_moe` model always uses the line chat, in a terminal too, and `--plain` is
 accepted there and changes nothing.
 Without `--max-new-tokens`, `chat` replies with at most 128 new tokens or half of the
-model's positions, whichever is fewer, in every mode; a value you give stays strict
-and exits with 2 when the message cannot fit next to it.
+model's positions, whichever is fewer, in every mode but `--fast`, where it is half of
+`--context`; a value you give stays strict and exits with 2 when the message cannot fit
+next to it. `--fast` is for a `qwen4_moe` pack in `generate` and `chat`: it writes
+replies faster and less exactly, and `docs/qwen4.md` has the measured difference.
 
 `serve` loads one ChatML model once and answers the OpenAI chat completions
 API with the standard library only: `POST /v1/chat/completions` (`messages`,
@@ -177,14 +179,14 @@ is `null`. On an error stdout carries `{"error": "<message>"}` instead.
 | `train` | `steps`, `first_loss`, `final_loss`, `eval_loss_before`, `eval_loss_after` (null without `--eval-data`), `measured_peak_mib`, `seconds`, `out_dir`, `adapter` (null on ranks above 0, which save nothing), and with `--keep-best` only, `best_step` (the step whose adapter was saved), `best_eval_loss` (its held-out loss) and `stopped_early` (true when `--patience` ended the run before the last step; `steps` still counts the steps that ran and `eval_loss_after` is the loss after the last of them), and with `--q4-weights` only, `q4_weights` (`modules`, `skip`, `group`, `tensors`: the 4-bit selection and how many tensors it stored at 4 bits), and with `--q8-weights` only, `q8_weights` (`tensors`: how many tensors it stored at 8 bits), and when the cooperative-matrix kernels run only, `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`: the dynamic loss scale at the end, the optimizer steps it skipped on overflow, and the matmul workgroups that clamped an input past the f16 range), and with `FERROTENSOR_AUTOTUNE` on in that setting only, `autotune` (`mode`, `seconds` spent on trials, `shapes_tuned`, `shapes_cached`, `shapes_open`, `shapes_settled_at_end`, `budget_exhausted`, `cache_file`), and with `--task dpo` only, `rewards_chosen` and `rewards_rejected` (`dpo_beta` times the log-ratio of the policy to the reference, the mean over the pairs of the last logged window), `reward_accuracy` (the share of those pairs whose chosen reward is above the rejected one) and `dpo_beta`; `first_loss`, `final_loss` and the eval losses are then DPO losses |
 | `eval` | `examples`, `tokens`, `loss`, `perplexity`, `seconds`, `f16_overflows` (staging threads of the cooperative-matrix kernels that went past the f16 range, which made an example run again on the f32 kernels; 0 when none did; absent with `--task dpo`); with `--task dpo`, `examples` counts pairs, `loss` is the DPO loss, `perplexity` is absent, and `rewards_chosen`, `rewards_rejected`, `reward_accuracy` and `dpo_beta` are the means over the whole file |
 | `generate` | `text`, `prompt_tokens`, `new_tokens`, `tokens_per_second` (decode speed: tokens picked after the first per second of decode time, prompt time left out; null when none were), `prefill_seconds` (time to run the prompt), `kv_cache`, `f16_overflows` (as for `eval`, for the pass over the prompt), `draft_tokens_proposed` and `draft_tokens_accepted` (guessed tokens that went into a pass with `--speculate`, and the ones that were the model's own pick; both 0 without it), and with `--profile` only, `profile` (`kernel_timing`, `prefill` and `decode`: see [GPU time by kernel](#gpu-time-by-kernel---profile)) |
-| `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses` |
-| `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn) |
+| `generate` (a `qwen4_moe` model) | `text`, `prompt_tokens`, `new_tokens`, `token_ids`, `tokens_per_second`, `prefill_seconds`, `prefill_chunk` (prompt tokens that went through a layer together; 1 is token by token), `expert_slots` (per layer, on the GPU, when the run ended), `slot_resizes` (how often the pool changed its size; 0 with `--expert-slots N`), `slot_sizes` (the slots per layer in order, the start first), `experts` (per layer), `expert_hits`, `expert_misses`; with `--fast` also `fast`: `weight_late` and `weight_left_out` (the share of the routing weight whose experts were added a layer late or not at all), `mb_read_per_token` and `passes` (`rows`, `passes`, `tokens`, `tokens_per_pass`, `ms_per_pass`, `ms_gpu_wait_per_pass`, `ms_drafts_per_pass`, and for the guesses of the `head` and those by `copy`: `passes`, `ran`, `judged` and `right` per depth) |
+| `chat` (a `qwen4_moe` model) | the `chat` keys, then `prefill_chunk`, `experts_per_token`, `expert_slots` (per layer, after the reply) and `slot_resizes` (during this turn); with `--fast` also `fast`, as for `generate` |
 | `chat` | one object per reply, each on its own line: `reply`, `prompt_tokens` (the whole conversation), `cached_tokens` (prompt tokens taken from the KV cache of earlier turns, not run again), `new_tokens`, `tokens_per_second`, `prefill_seconds`, `f16_overflows`, `draft_tokens_proposed` and `draft_tokens_accepted` (as for `generate`; with the kept cache the prefill runs only the uncached tokens) |
 | `merge` | `out_dir`, `merged` (tensors with the adapter added), `copied` (tensors copied byte for byte) |
 | `export-gguf` | `out_file`, `tensors` (tensors in the GGUF file), `merged` (tensors with the `--lora` adapter added; 0 without it); with `--adapter-only`, `adapted` (the weights the adapter changes, each written as a `lora_a` and a `lora_b` tensor) in place of `merged` |
 | `pack` | `out_file`, `gguf_tensors` (tensors in the GGUF part), `tail_tensors` (own copies and adapter tensors in the tail), `tail_bytes`, `file_bytes` |
 | `pretrain` | every `train` key, then, when a memory budget is known, `chosen` (`batch_size`, `seq_len`, `precision`, `checkpoint_blocks`), `grad_accum`, `budget_mib`, `estimated_peak_mib` (the plan's estimate of the peak, to compare with `measured_peak_mib`) and `fits`; then `parameters`, `vocab_size` (259 for the byte-level tokenizer, `--vocab-size` for BPE), `tokenizer` (`"byte"` or `"bpe"`), `loss_on` (`"response"` or `"all"` for chat rows; absent for text) and `optimizer` (`"adamw"` or `"muon"`), `precision` (`"f32"` or `"f16-mixed"`), `shape` (`layers`, `hidden`, `heads`, `mlp_hidden`, `context` of the model built; `--params SIZE` picks the first four, otherwise `--layers`, `--hidden`, `--heads` and `--mlp-hidden` set them) and, with `--precision f16-mixed` only, `f16_tensors` (the weights that have an f16 copy); `loss_scaler` (`scale`, `skipped_steps`, `f16_overflows`) is present when a loss scaler ran |
-| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), and `error` only on failure |
+| `info` | `ferrotensor`, `os`, `arch`, `adapters` (one object per GPU, `selected` marks the one used, `kernel_timing` the mode `--profile` would time kernels in, or null, `cooperative_matrix` the cooperative-matrix shapes it offers: `m`, `n`, `k`, `ab_type`, `cr_type`, `saturating_accumulation`; the device asks for them by default only on a Vulkan NVIDIA GPU, and on any GPU with `FERROTENSOR_EXPERIMENTAL=1`), `coop_default` (`"on"`, `"off"`, `"forced"` or `"refused by self-check"`: whether the cooperative-matrix kernels run on the selected GPU), `checks` (null without `--check`; with it, one entry per kernel check, the cooperative-matrix ones included), `status` (`"ok"`, `"software_adapter"` when the selected adapter has device type `Cpu`, with `--allow-software` too, `"check_failed"`, `"no_adapter_selected"` or `"no_adapter"`), `hidden_adapters` (the adapters that wgpu found and left out: `name`, `backend`, `device_type`, `reason`), `warnings` (one string for each path in a driver-file variable of the Vulkan loader that does not exist), and `error` only on failure |
 | `q4-report` | `model`, `group`, `tensors` (one object per 2-D weight, by name: `name`, `shape` as stored, `relative_error`, `max_abs_error`, `groups`, `outlier_groups`, `outlier_fraction`) |
 
 `chat` is the one command that prints more than one object: it reads one
@@ -229,7 +231,8 @@ no `--json`.
 
 Code 2 covers: a missing model directory, `config.json` or data file; a
 checkpoint the model builder cannot load (a missing or misshapen weight, or a
-`config.json` feature the forward pass lacks: a `hidden_act` other than SiLU
+`config.json` feature the forward pass lacks: a `hidden_act` other than `silu`,
+`swish`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast`, `gelu` or `relu`
 (for `gpt2`, an `activation_function` other than `gelu_new`, `gelu_pytorch_tanh`,
 `gelu_fast`, `gelu`, `relu` or `silu`, and `scale_attn_by_inverse_layer_idx`,
 `reorder_and_upcast_attn` or `scale_attn_weights: false`),
@@ -238,7 +241,7 @@ a `rope_scaling` or `rope_parameters` type other than `default` and `llama3`
 `factor`, `low_freq_factor` or `high_freq_factor`, or with no context length
 (`original_max_position_embeddings` in the object or the config, else
 `max_position_embeddings`), `use_sliding_window: true` for a `model_type` other than
-`mistral` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
+`mistral`, `phi3` and `qwen2`, a `sliding_attention` layer without a window, a head size above 128); a model
 id that is not in the Hugging Face cache or whose snapshot has no `config.json` (`error` names the cache and
 `hf download <id>`); a flag
 value out of range; `serve` finding its address in use or not bindable (the
@@ -251,6 +254,9 @@ a record that lacks `prompt`, `chosen` or `rejected`, or with no usable pair;
 a `--q4-modules` / `--q4-skip` selection that matches no
 weight; `--q8-weights` with a file of trained base weights or with `--task dpo`;
 a dataset with no usable examples or with a line that does not parse (`error` names the line); no GPU adapter;
+`info --check` when the adapter it would use is a software rasteriser (device
+type `Cpu`: llvmpipe, lavapipe, WARP) and `--allow-software` is not given, or
+when no adapter could be selected;
 `plan` or `finetune` finding no configuration that fits; `train` or
 `finetune` with a `--lora-plus-ratio` that is not finite and above 0, with
 `--rslora` or `--lora-plus-ratio` and a `--train-modules` other than `lora`,
@@ -270,12 +276,14 @@ does not match the base); `export-gguf` refusing its input (an `--out` that
 exists, a `model_type` other than `llama` or `qwen2`, a config `family_spec`
 refuses such as scaled RoPE (Llama 3.1 and later: the
 model builder accepts it, the GGUF file cannot carry it), a sliding window (Qwen2
-with `use_sliding_window`: the builder runs it, the file has no window), a bias other than the query, key and value biases of a
+with `use_sliding_window`: the builder runs it, the file has no window), a `hidden_act`
+other than SiLU (`gelu`, `gelu_new`, `gelu_pytorch_tanh`, `gelu_fast` and `relu`
+run here, but llama.cpp runs SiLU; `pack` refuses it too), a bias other than the query, key and value biases of a
 `qwen2` model, a quantized base, a tokenizer that
 is neither byte-level BPE with the GPT-2, SmolLM or Qwen2 pre-tokenizer nor SentencePiece in
 TinyLlama's form, an adapter that
 does not match the base; with `--adapter-only`, which writes the adapter
-alone, a scaled RoPE, a sliding window, a bias and the tokenizer do not stop
+alone, a scaled RoPE, a sliding window, an activation, a bias and the tokenizer do not stop
 the export, and it refuses a PiSSA adapter, an adapter of the embeddings or
 of an `lm_head` tied to them, and alpha 0, which llama.cpp reads as scale
 1); and `pretrain` refusing a `--params` outside 1m to 2b or given with
@@ -506,10 +514,13 @@ measured on one GPU. `FERROTENSOR_AUTOTUNE=1` times candidates instead, inside
 the training step: each product (layout, kernel variant, rows rounded up to a
 bucket, N and K) runs three timed trials per candidate as real work, read back
 from GPU timestamp queries, and then keeps the fastest unless the static pick
-is within 3%. The choices are saved to `autotune.txt` in the platform's cache
-directory (`FERROTENSOR_AUTOTUNE_CACHE` sets the path), keyed by adapter,
-driver and Ferrotensor version, and a later run starts from them; a file for
-another adapter or a corrupt file is ignored with a warning on stderr.
+is within 3%. Above 256 rows a product runs one timed trial at a time, a
+candidate's time is its fastest trial (up to 256 rows, the median), and the
+candidates are the largest tiles first, with K whole or split into 2 or 4
+slices or to fill the GPU. The choices are saved to `autotune.txt` in the
+platform's cache directory (`FERROTENSOR_AUTOTUNE_CACHE` sets the path), keyed
+by adapter, driver and Ferrotensor version, and a later run starts from them; a
+file for another adapter or a corrupt file is ignored with a warning on stderr.
 `FERROTENSOR_AUTOTUNE=retune` ignores the file, and
 `FERROTENSOR_AUTOTUNE_BUDGET` (seconds, default 30) stops new products from
 starting trials once that much time went into them. A trial's K split sums its
@@ -565,6 +576,9 @@ warning.
   `FERROTENSOR_QWEN4_TINY_PACK` (that checkpoint packed with
   `ferrotensor pack`), `FERROTENSOR_QWEN4_TINY_MODEL` (a tiny checkpoint
   directory with a `tokenizer.json`, for the CLI tests),
+  `FERROTENSOR_QWEN4_DRAFT_FIXTURE` (the tiny checkpoint with a draft head from
+  `scripts/gen_qwen4_draft_fixture.py` and its pack `model.ft.gguf`, for the
+  tests of `--fast`),
   `FERROTENSOR_QWEN4_COMPAT_DIR` (the real `tokenizer-compat` directory) and
   `FERROTENSOR_QWEN4_TOKENIZER_JSON` (the real `tokenizer.json`).
 - No `unwrap`, `expect` or `panic!` outside tests; propagate errors with `?`.
@@ -586,7 +600,9 @@ warning.
   more is also built without bounds checks: each of its accesses has its own
   guard (see `Coop::kernel`), and the `fcntl(F_NOCACHE)` call in
   `ferrotensor-loader/src/nocache.rs`, which makes the reads of expert entries
-  skip the page cache on macOS.
+  skip the page cache on macOS, and `ferrotensor-backend/src/metal.rs`, which
+  makes Metal buffers through wgpu's `as_hal`: buffers in memory that the host
+  writes directly, and a residency set that keeps the weights in memory.
 - A comment says why the code does something. A doc comment is one summary sentence, plus
   `# Errors`, `# Panics` or `# Safety` when they apply.
 - No new dependency without the maintainer's approval. One concern per PR.
